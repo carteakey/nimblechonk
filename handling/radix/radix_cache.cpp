@@ -153,6 +153,7 @@ bool same_message_prefix(const std::vector<ChatMessage>& a, const std::vector<Ch
 
 bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessage>& msgs,
                          const std::string& effort, const std::string& tools_json,
+                         const std::string& json_schema = "",
                          std::string* reason_out = nullptr) {
     const size_t n = sc.msgs.size();
     if (!sc.eos) {
@@ -165,6 +166,10 @@ bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessage>& ms
     }
     if (tools_json != sc.tools_json) {
         if (reason_out) *reason_out = "tools schema changed";
+        return false;
+    }
+    if (json_schema != sc.json_schema) {
+        if (reason_out) *reason_out = "response_format json_schema changed";
         return false;
     }
     if (msgs.size() < n + 2) {
@@ -529,7 +534,8 @@ void RadixCache::load_disk_index() {
             }
             return true;
         };
-        if (cfs && memcmp(cmagic, "NCRXCNV1", 8) == 0 && ccount <= 4096) {
+        const bool is_v2 = (memcmp(cmagic, "NCRXCNV2", 8) == 0);
+        if (cfs && (is_v2 || memcmp(cmagic, "NCRXCNV1", 8) == 0) && ccount <= 4096) {
             for (u32 i = 0; i < ccount; ++i) {
                 u64 hash = 0;
                 u32 n_msgs = 0;
@@ -541,6 +547,7 @@ void RadixCache::load_disk_index() {
                 SavedConv sc;
                 sc.eos = (eos_b != 0);
                 if (!read_str(sc.effort) || !read_str(sc.tools_json) ||
+                    (is_v2 && !read_str(sc.json_schema)) ||
                     !read_str(sc.content) || !read_str(sc.reasoning) ||
                     !read_calls(sc.calls)) break;
                 sc.msgs.resize(n_msgs);
@@ -577,7 +584,7 @@ void RadixCache::load_disk_index() {
                 break;
             }
             if (ei.has_conv && ej.has_conv && ej.ids.size() > ei.ids.size() &&
-                conv_matches_prefix(ei.conv, ej.conv.msgs, ej.conv.effort, ej.conv.tools_json)) {
+                conv_matches_prefix(ei.conv, ej.conv.msgs, ej.conv.effort, ej.conv.tools_json, ej.conv.json_schema)) {
                 superseded = true;
                 break;
             }
@@ -645,7 +652,7 @@ void RadixCache::save_disk_index() const {
         };
         u32 ccount = 0;
         for (const auto& e : disk_entries_) if (e.has_conv && e.conv.eos) ccount++;
-        cfs.write("NCRXCNV1", 8);
+        cfs.write("NCRXCNV2", 8);
         cfs.write(reinterpret_cast<const char*>(&ccount), sizeof(ccount));
         for (const auto& e : disk_entries_) {
             if (!e.has_conv || !e.conv.eos) continue;
@@ -656,6 +663,7 @@ void RadixCache::save_disk_index() const {
             cfs.write(reinterpret_cast<const char*>(&n_msgs), sizeof(n_msgs));
             write_str(e.conv.effort);
             write_str(e.conv.tools_json);
+            write_str(e.conv.json_schema);
             write_str(e.conv.content);
             write_str(e.conv.reasoning);
             write_calls(e.conv.calls);
@@ -744,7 +752,7 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
             drop = true;
         }
         if (!drop && last_conv.eos && e.has_conv && e.ids.size() < kv_ids.size() &&
-            conv_matches_prefix(e.conv, last_conv.msgs, last_conv.effort, last_conv.tools_json)) {
+            conv_matches_prefix(e.conv, last_conv.msgs, last_conv.effort, last_conv.tools_json, last_conv.json_schema)) {
             drop = true;
         }
         if (drop) {
@@ -953,10 +961,11 @@ void RadixCache::clear(Engine* eng, DFlash2Gen* dflash) {
 }
 
 bool RadixCache::extends_last_conv(const Engine& eng, const std::vector<ChatMessage>& msgs,
-                                   const std::string& effort, const std::string& tools_json) const {
+                                   const std::string& effort, const std::string& tools_json,
+                                   const std::string& json_schema) const {
     if (!opts.enabled || !opts.msg_continue) return false;
     if (kv_ids.empty() || (int)kv_ids.size() != eng.pos()) return false;
-    return conv_matches_prefix(last_conv, msgs, effort, tools_json);
+    return conv_matches_prefix(last_conv, msgs, effort, tools_json, json_schema);
 }
 
 void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label) {
@@ -1094,7 +1103,7 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
 std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const Tekken& tok, int eos_id,
                                           const std::vector<ChatMessage>& msgs, const std::string& effort,
                                           const std::string& tools_json, size_t& common_out,
-                                          std::string& mode_out) {
+                                          std::string& mode_out, const std::string& json_schema) {
     turn_seq++;
     last_miss_reason_.clear();
     std::vector<int> ids;
@@ -1102,7 +1111,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
     // Tier 1: Live message-level continuation (0 ms, 100% cached)
     if (opts.enabled && opts.msg_continue && !kv_ids.empty() && (int)kv_ids.size() == eng.pos()) {
         std::string miss_why;
-        if (conv_matches_prefix(last_conv, msgs, effort, tools_json, &miss_why)) {
+        if (conv_matches_prefix(last_conv, msgs, effort, tools_json, json_schema, &miss_why)) {
             ids = kv_ids;
             ids.push_back(eos_id);
             render_messages_tail(tok, msgs, last_conv.msgs.size() + 1, ids);
@@ -1123,7 +1132,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
         for (size_t ri = recent_convs_.size(); ri-- > 0;) {
             const SavedConv& sc = recent_convs_[ri];
             if (sc.pre_gen_pos == 0 || sc.pre_gen_pos > kv_ids.size()) continue;
-            if (effort != sc.effort || tools_json != sc.tools_json) continue;
+            if (effort != sc.effort || tools_json != sc.tools_json || json_schema != sc.json_schema) continue;
             if (msgs.size() <= sc.msgs.size()) continue;
             if (!same_message_prefix(sc.msgs, msgs, sc.msgs.size())) continue;
             RadixNode* anchor = trie_find_exact_state(kv_ids, sc.pre_gen_pos);
@@ -1154,7 +1163,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
     }
 
     // Build full token-ID prompt so we can compare live RAM Trie depth vs NVMe depth fairly!
-    ids = build_prompt(tok, msgs, effort, tools_json);
+    ids = build_prompt(tok, msgs, effort, tools_json, json_schema);
 
     // Compute best live RAM match depth (Tier 2 exact-prefix or Tier 3 radix-rewind)
     size_t best_live_depth = 0;
@@ -1181,7 +1190,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
         for (size_t i = 0; i < disk_entries_.size(); ++i) {
             const auto& de = disk_entries_[i];
             if (!de.has_conv || de.ids.empty() || de.ids.size() > (size_t)eng.options().max_ctx) continue;
-            if (de.ids.size() > best_dlen && conv_matches_prefix(de.conv, msgs, effort, tools_json)) {
+            if (de.ids.size() > best_dlen && conv_matches_prefix(de.conv, msgs, effort, tools_json, json_schema)) {
                 best_dlen = de.ids.size();
                 best_disk = (int)i;
             }
@@ -1214,7 +1223,7 @@ void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& 
                              const std::string& effort, const std::string& tools_json,
                              const std::string& content, const std::string& reasoning,
                              const std::vector<ToolCall>& calls, bool hit_eos,
-                             size_t pre_gen_pos) {
+                             size_t pre_gen_pos, const std::string& json_schema) {
     if (hit_eos && (int)kv_ids.size() == eng.pos()) {
         SavedConv sc;
         sc.msgs = msgs;
@@ -1223,6 +1232,7 @@ void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& 
                 if (p.kind == ContentPart::IMAGE) { p.image.clear(); p.image.shrink_to_fit(); }
         sc.effort = effort;
         sc.tools_json = tools_json;
+        sc.json_schema = json_schema;
         sc.content = content;
         sc.reasoning = reasoning;
         sc.calls = calls;

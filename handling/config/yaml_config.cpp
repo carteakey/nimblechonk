@@ -543,6 +543,7 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("kv-window")) cfg.memory.kv_window = as_int("kv-window");
     if (has("kv-sink")) cfg.memory.kv_sink = as_int("kv-sink");
     if (has("kv")) cfg.memory.kv_fp8 = (lower(str("kv")) == "fp8");
+    if (has("kv-host-kv")) cfg.memory.kv_host_kv = as_bool("kv-host-kv");
     if (has("iq")) cfg.memory.iq_fp8 = (lower(str("iq")) == "fp8");
     if (has("no-grow")) cfg.memory.kv_grow = false;
     if (has("no-lock")) cfg.memory.lock_memory = false;
@@ -550,6 +551,9 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     // core & platform
     if (has("pack12")) cfg.core.pack12 = as_bool("pack12");
     if (has("dense-fp8")) cfg.core.dense_fp8 = as_bool("dense-fp8");
+    if (has("gdp-nvfp4")) cfg.core.gdp_nvfp4 = as_bool("gdp-nvfp4");
+    if (has("head-q6")) cfg.core.head_q6 = as_bool("head-q6");
+    if (has("head-fp8")) cfg.core.head_fp8 = as_bool("head-fp8");
     if (has("fuse-db")) cfg.core.fuse_db = as_bool("fuse-db");
     if (has("head2")) cfg.core.head2 = as_bool("head2");
     if (has("draft-head")) cfg.core.draft_head = as_bool("draft-head");
@@ -569,6 +573,12 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("ingest-keep-gb")) cfg.core.ingest_keep_ram_gb = as_dbl("ingest-keep-gb");
     if (has("gpu-sample")) cfg.core.gpu_sample = as_bool("gpu-sample");
     if (has("mtp-spec")) cfg.core.mtp_spec = as_bool("mtp-spec");
+    if (has("mtp-experts")) cfg.core.mtp_experts = std::clamp(as_int("mtp-experts"), 16, 512);
+    if (has("mtp-bits")) {
+        int b = as_int("mtp-bits");
+        if (b == 2 || b == 4) cfg.core.mtp_bits = b;
+        else fprintf(stderr, "warning: ignoring invalid --mtp-bits=%d (must be 2 or 4)\n", b);
+    }
     if (has("slab-chunk")) cfg.core.slab_chunk = as_int("slab-chunk");
     if (has("gpu-experts")) cfg.core.gpu_experts = as_int("gpu-experts");
     if (has("handover-mb")) cfg.core.handover_mb = as_dbl("handover-mb");

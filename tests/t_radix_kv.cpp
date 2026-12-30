@@ -13,10 +13,13 @@
 #include "api/http_proto.h"
 #include "api/http_server.h"
 #include "config/yaml_config.h"
+#include "engine/sampler.h"
 #include "kernels/gpu/attn.h"
 #include "kernels/gpu/cuda.h"
 #include "radix/radix_cache.h"
 #include "telemetry/reporter.h"
+#include "tokenizer/chat.h"
+#include "tokenizer/tekken.h"
 #include "update/updater.h"
 #include "vision/img_decode.h"
 
@@ -259,6 +262,105 @@ static void test_handling_and_radix_helpers() {
     }
 }
 
+static void test_tool_choice_schema_and_cli() {
+    // 1. tool_choice parsing & validation
+    {
+        const char* tools_raw = R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}])";
+        Json jtools = Json::parse(tools_raw, strlen(tools_raw));
+        ToolChoice tc;
+        std::string err;
+
+        Json r_none = Json::parse("{\"tool_choice\":\"none\"}", 22);
+        check(parse_tool_choice_json(r_none, &jtools, tc, err) && tc.mode == ToolChoice::NONE,
+              "tool_choice: parses 'none'");
+
+        Json r_req = Json::parse("{\"tool_choice\":\"required\"}", 26);
+        check(parse_tool_choice_json(r_req, &jtools, tc, err) && tc.mode == ToolChoice::REQUIRED,
+              "tool_choice: accepts 'required' with non-empty tools");
+        err.clear();
+        check(!parse_tool_choice_json(r_req, nullptr, tc, err) && !err.empty(),
+              "tool_choice: rejects 'required' when tools is absent");
+
+        const char* named_ok = R"({"tool_choice":{"type":"function","function":{"name":"get_weather"}}})";
+        Json r_named = Json::parse(named_ok, strlen(named_ok));
+        check(parse_tool_choice_json(r_named, &jtools, tc, err) &&
+              tc.mode == ToolChoice::NAMED && tc.function_name == "get_weather",
+              "tool_choice: validates known named function");
+
+        const char* named_bad = R"({"tool_choice":{"type":"function","function":{"name":"missing_fn"}}})";
+        Json r_bad = Json::parse(named_bad, strlen(named_bad));
+        err.clear();
+        check(!parse_tool_choice_json(r_bad, &jtools, tc, err) && !err.empty(),
+              "tool_choice: rejects unknown named function");
+
+        Json r_inv = Json::parse("{\"tool_choice\":\"bogus\"}", 23);
+        err.clear();
+        check(!parse_tool_choice_json(r_inv, &jtools, tc, err) && !err.empty(),
+              "tool_choice: rejects invalid string");
+    }
+
+    // 2. tool_choice: "none" bans [TOOL_CALLS] via Sampler::LogitAdjust
+    {
+        SamplerParams sp;
+        sp.temperature = 0.0f;
+        Sampler smp(sp);
+        std::vector<f32> logits(32, 0.0f);
+        const int id_tool_calls = 9;
+        logits[id_tool_calls] = 50.0f;
+        logits[15] = 2.5f;
+        check(smp.sample(logits.data(), (int)logits.size()) == id_tool_calls,
+              "tool_choice none: unadjusted argmax picks [TOOL_CALLS]");
+
+        LogitAdjust adj;
+        adj.bias.push_back({id_tool_calls, -100.0f});
+        check(adj.active(), "tool_choice none: LogitAdjust is active");
+        smp.adjust(logits.data(), (int)logits.size(), adj, {});
+        check(smp.sample(logits.data(), (int)logits.size()) == 15,
+              "tool_choice none: Sampler::adjust bans [TOOL_CALLS] cleanly");
+    }
+
+    // 3. response_format.json_schema -> [MODEL_SETTINGS]
+    {
+        const char* rf_raw = R"({"response_format":{"type":"json_schema","json_schema":{"name":"ans","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}})";
+        Json jrf = Json::parse(rf_raw, strlen(rf_raw));
+        std::string schema, err;
+        check(parse_response_format_json(jrf, schema, err) &&
+              schema == "{\"type\": \"object\", \"properties\": {\"ok\": {\"type\": \"boolean\"}}}",
+              "response_format: extracts canonical json_schema");
+        std::string ms = model_settings_json("high", schema);
+        check(ms == "{\"json_schema\": {\"type\": \"object\", \"properties\": {\"ok\": {\"type\": \"boolean\"}}}, \"reasoning_effort\": \"high\"}",
+              "response_format: model_settings_json embeds json_schema");
+
+        const char* rf_obj = R"({"response_format":{"type":"json_object"}})";
+        Json jrf_obj = Json::parse(rf_obj, strlen(rf_obj));
+        check(parse_response_format_json(jrf_obj, schema, err) && schema == "{\"type\": \"object\"}",
+              "response_format: json_object maps to {\"type\": \"object\"}");
+
+        const char* rf_bad = R"({"response_format":{"type":"xml"}})";
+        Json jrf_bad = Json::parse(rf_bad, strlen(rf_bad));
+        err.clear();
+        check(!parse_response_format_json(jrf_bad, schema, err) && !err.empty(),
+              "response_format: rejects unsupported type");
+    }
+
+    // 4. New CLI overrides in apply_cli_overrides
+    {
+        NimbleConfig cfg;
+        std::map<std::string, std::string> kv = {
+            {"gdp-nvfp4", "off"},
+            {"head-q6", "on"},
+            {"head-fp8", "on"},
+            {"kv-host-kv", "on"},
+            {"mtp-experts", "256"},
+            {"mtp-bits", "4"},
+        };
+        apply_cli_overrides(cfg, kv);
+        check(!cfg.core.gdp_nvfp4 && cfg.core.head_q6 && cfg.core.head_fp8 &&
+              cfg.memory.kv_host_kv && cfg.core.mtp_experts == 256 && cfg.core.mtp_bits == 4,
+              "cli_overrides: applies --gdp-nvfp4, --head-q6, --head-fp8, --kv-host-kv, --mtp-experts, --mtp-bits");
+    }
+}
+
 int main() {
     gpu::init();
     // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
@@ -271,6 +373,7 @@ int main() {
     test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
     test_yaml_config();
     test_handling_and_radix_helpers();
+    test_tool_choice_schema_and_cli();
 
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

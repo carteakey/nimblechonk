@@ -655,7 +655,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                                    const std::function<void(int, int)>& on_prefill_progress,
                                    const std::function<bool()>& is_cancelled,
                                    size_t sys_anchor,
-                                   const f32* const* embed_override) {
+                                   const f32* const* embed_override,
+                                   const LogitAdjust* logit_adjust) {
     RunResult res;
     res.n_prompt = (int)ids.size();
     res.n_cached = (int)common;
@@ -682,9 +683,26 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     }
 
     Sampler smp(sp);
+    const bool has_adj = (logit_adjust && logit_adjust->active());
     f32 delta = 0.0f;
-    const bool gs = use_gpu_sample && smp.cand_delta(&delta);
+    const bool gs = !has_adj && use_gpu_sample && smp.cand_delta(&delta);
     const int vocab = eng->cfg().vocab;
+    std::vector<f32> adj_logits;
+    std::vector<int> adj_counts;
+    const bool need_counts = has_adj && (logit_adjust->presence != 0.0f || logit_adjust->frequency != 0.0f);
+    if (has_adj) adj_logits.resize((size_t)vocab);
+    if (need_counts) adj_counts.assign((size_t)vocab, 0);
+    auto sample_next = [&](const LogitCands* cand, const f32* raw) -> int {
+        if (has_adj) {
+            const f32* src = raw ? raw : eng->fetch_logits();
+            std::memcpy(adj_logits.data(), src, (size_t)vocab * sizeof(f32));
+            smp.adjust(adj_logits.data(), vocab, *logit_adjust, adj_counts);
+            return smp.sample(adj_logits.data(), vocab);
+        }
+        int id = cand ? smp.sample_cands(cand->id, cand->val, cand->n, cand->max) : smp.sample(raw, vocab);
+        if (id < 0) id = smp.sample(eng->fetch_logits(), vocab);
+        return id;
+    };
 
     res.t0 = tiers->stats();
     Timer tp;
@@ -854,8 +872,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         return res;
     }
 
-    int tok_id = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : smp.sample(logits, vocab);
-    if (tok_id < 0) tok_id = smp.sample(eng->fetch_logits(), vocab);
+    int tok_id = sample_next(cd, logits);
 
     if (save_ckpt) radix.save_checkpoint(*eng);
     maybe_compact_kv_window();
@@ -875,7 +892,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tg;
     auto stopped = [&]() { return stop_flag && stop_flag->load(); };
 
-    if (dflash && dflash->loaded() && max_new > 1) {
+    if (dflash && dflash->loaded() && max_new > 1 && !has_adj) {
         res.n_gen = 1;
         bool cont = on_token(tok_id);
         if (tok_id == eos_id) {
@@ -951,6 +968,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         }
 
         bool keep_going = on_token(tok_id);
+        if (need_counts && tok_id >= 0 && tok_id < vocab) adj_counts[(size_t)tok_id]++;
         if (tok_id == eos_id) {
             res.finish_reason = "stop";
             res.hit_eos = true;
@@ -977,8 +995,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         } else {
             step_logits(tok_id);
             radix.kv_ids.push_back(tok_id);
-            tok_id = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : smp.sample(logits, vocab);
-            if (tok_id < 0) tok_id = smp.sample(eng->fetch_logits(), vocab);
+            tok_id = sample_next(cd, logits);
             if (kv_window > 0 && eng->pos() >= kv_window) {
                 maybe_compact_kv_window();
             }
@@ -997,19 +1014,22 @@ RunResult Runtime::run_completion(const std::vector<int>& ids, const SamplerPara
                                   bool reuse_kv, const std::function<bool(int)>& on_token,
                                   Telemetry* tele,
                                   const std::function<void(int, int)>& on_prefill_progress,
-                                  const std::function<bool()>& is_cancelled) {
+                                  const std::function<bool()>& is_cancelled,
+                                  const LogitAdjust* logit_adjust) {
     radix.last_conv.eos = false;
     std::string mode;
     size_t common = radix.resolve_prefix_ids(*eng, dflash.get(), ids, reuse_kv, mode);
     return run_with_prefix(ids, common, mode, sp, max_new, reuse_kv, tele, on_token,
-                           on_prefill_progress, is_cancelled);
+                           on_prefill_progress, is_cancelled, 0, nullptr, logit_adjust);
 }
 
 RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, const std::string& effort,
                                        const std::string& tools_json, const SamplerParams& sp, int max_new,
                                        Telemetry* tele, const std::function<bool(int)>& on_token,
                                        const std::function<void(int, int)>& on_prefill_progress,
-                                       const std::function<bool()>& is_cancelled) {
+                                       const std::function<bool()>& is_cancelled,
+                                       const std::string& json_schema,
+                                       const LogitAdjust* logit_adjust) {
     if (chat_has_images(msgs)) {
         if (!vision) {
             RunResult err_res;
@@ -1022,7 +1042,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         std::string enc_err;
 
         // Check if this extends the active live multimodal conversation (Tier 1 msg-continue: skips re-prefilling images!)
-        if (radix.extends_last_conv(*eng, msgs, effort, tools_json)) {
+        if (radix.extends_last_conv(*eng, msgs, effort, tools_json, json_schema)) {
             const size_t n_prev = radix.last_conv.msgs.size();
             std::vector<int> ids = radix.kv_ids;
             const size_t common = ids.size();
@@ -1058,7 +1078,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
             }
             return run_with_prefix(ids, common, "msg-continue", sp, max_new, false, tele, on_token,
                                    on_prefill_progress, is_cancelled, 0,
-                                   tail_refs.empty() ? nullptr : embed_ov.data());
+                                   tail_refs.empty() ? nullptr : embed_ov.data(), logit_adjust);
         }
 
         // Full multimodal prompt: encode all images on CPU (hash-cached) and build [IMG] token grid + embed_override
@@ -1077,7 +1097,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         }
         std::vector<PromptEmbedRef> refs;
         std::vector<int> ids = build_prompt_mm(tok, msgs, effort, vc.image_token_id, vc.image_break_token_id,
-                                               vc.image_end_token_id, layouts, refs, tools_json);
+                                               vc.image_end_token_id, layouts, refs, tools_json, json_schema);
         std::vector<const f32*> embed_ov(ids.size(), nullptr);
         const int dim = vision->text_dim();
         for (const auto& r : refs) {
@@ -1092,18 +1112,18 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                             : radix.resolve_prefix_ids(*eng, dflash.get(), pre_ids, true, mode);
         if (common > first_img) common = first_img;
         return run_with_prefix(ids, common, mode, sp, max_new, false, tele, on_token,
-                               on_prefill_progress, is_cancelled, 0, embed_ov.data());
+                               on_prefill_progress, is_cancelled, 0, embed_ov.data(), logit_adjust);
     }
 
     size_t common = 0;
     std::string mode;
-    std::vector<int> ids = radix.resolve_chat(*eng, dflash.get(), tok, eos_id, msgs, effort, tools_json, common, mode);
+    std::vector<int> ids = radix.resolve_chat(*eng, dflash.get(), tok, eos_id, msgs, effort, tools_json, common, mode, json_schema);
     size_t sys_anchor = 0;
     if (radix.opts.enabled && common == 0 &&
         ((!msgs.empty() && msgs[0].role == "system") || !tools_json.empty())) {
         std::vector<int> hdr;
         const std::string* sys = (!msgs.empty() && msgs[0].role == "system") ? &msgs[0].content : nullptr;
-        chat_begin(tok, sys, effort, tools_json, hdr);
+        chat_begin(tok, sys, effort, tools_json, hdr, json_schema);
         if ((int)hdr.size() >= radix.opts.min_checkpoint_tokens &&
             hdr.size() < ids.size() &&
             std::equal(hdr.begin(), hdr.end(), ids.begin())) {
@@ -1111,7 +1131,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         }
     }
     return run_with_prefix(ids, common, mode, sp, max_new, true, tele, on_token,
-                           on_prefill_progress, is_cancelled, sys_anchor);
+                           on_prefill_progress, is_cancelled, sys_anchor, nullptr, logit_adjust);
 }
 
 } // namespace nc

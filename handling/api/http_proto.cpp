@@ -380,4 +380,123 @@ void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs) {
     msgs = std::move(merged);
 }
 
+bool parse_tool_choice_json(const Json& req, const Json* jtools, ToolChoice& out, std::string& err) {
+    out = ToolChoice{};
+    const Json* jtc = req.find("tool_choice");
+    if (!jtc || jtc->is_null()) return true;
+    const bool has_tools = (jtools && jtools->is_array() && jtools->size() > 0);
+    if (jtc->is_string()) {
+        const std::string& s = jtc->as_string();
+        if (s == "auto") {
+            out.mode = ToolChoice::AUTO;
+            return true;
+        }
+        if (s == "none") {
+            out.mode = ToolChoice::NONE;
+            return true;
+        }
+        if (s == "required") {
+            if (!has_tools) {
+                err = "tool_choice 'required' requires a non-empty 'tools' array";
+                return false;
+            }
+            out.mode = ToolChoice::REQUIRED;
+            return true;
+        }
+        err = "tool_choice must be 'auto', 'none', 'required', or a function object";
+        return false;
+    }
+    if (jtc->is_object()) {
+        const std::string type = jtc->string_or("type", "");
+        if (type != "function") {
+            err = "tool_choice object must have type \"function\"";
+            return false;
+        }
+        const Json* fn = jtc->find("function");
+        if (!fn || !fn->is_object()) {
+            err = "tool_choice.function must be an object";
+            return false;
+        }
+        const std::string name = fn->string_or("name", "");
+        if (name.empty()) {
+            err = "tool_choice.function.name must be a non-empty string";
+            return false;
+        }
+        if (!has_tools) {
+            err = "tool_choice specifies function '" + name + "' but 'tools' is empty";
+            return false;
+        }
+        bool found = false;
+        for (size_t i = 0; i < jtools->size(); ++i) {
+            const Json& t = jtools->at(i);
+            const Json* tf = t.is_object() ? t.find("function") : nullptr;
+            if (tf && tf->is_object() && tf->string_or("name", "") == name) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            err = "tool_choice specifies unknown function '" + name + "'";
+            return false;
+        }
+        out.mode = ToolChoice::NAMED;
+        out.function_name = name;
+        return true;
+    }
+    err = "tool_choice must be a string or an object";
+    return false;
+}
+
+bool parse_response_format_json(const Json& req, std::string& json_schema_out, std::string& err) {
+    json_schema_out.clear();
+    const Json* jrf = req.find("response_format");
+    if (!jrf || jrf->is_null()) {
+        if (const Json* jtop = req.find("json_schema"); jtop && !jtop->is_null()) {
+            if (!jtop->is_object()) {
+                err = "json_schema must be an object";
+                return false;
+            }
+            json_schema_out = json_canonical(*jtop);
+        }
+        return true;
+    }
+    if (!jrf->is_object()) {
+        err = "response_format must be an object";
+        return false;
+    }
+    const std::string type = jrf->string_or("type", "");
+    if (type == "text") return true;
+    if (type == "json_object") {
+        json_schema_out = "{\"type\": \"object\"}";
+        return true;
+    }
+    if (type == "json_schema") {
+        const Json* jjs = jrf->find("json_schema");
+        if (jjs && jjs->is_object()) {
+            if (const Json* js = jjs->find("schema")) {
+                if (!js->is_object()) {
+                    err = "response_format.json_schema.schema must be an object";
+                    return false;
+                }
+                json_schema_out = json_canonical(*js);
+                return true;
+            }
+            if (jjs->has("type") || jjs->has("properties") || jjs->has("$schema")) {
+                json_schema_out = json_canonical(*jjs);
+                return true;
+            }
+            err = "response_format.json_schema must contain a 'schema' object";
+            return false;
+        }
+        if (const Json* js = jrf->find("schema"); js && js->is_object()) {
+            json_schema_out = json_canonical(*js);
+            return true;
+        }
+        err = "response_format of type 'json_schema' requires a 'json_schema' object";
+        return false;
+    }
+    err = "unsupported response_format.type '" + type + "' (expected text, json_object, or json_schema)";
+    return false;
+}
+
 } // namespace nc

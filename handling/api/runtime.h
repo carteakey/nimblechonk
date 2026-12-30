@@ -106,19 +106,23 @@ struct Runtime {
                               const std::function<void(int, int)>& on_prefill_progress = {},
                               const std::function<bool()>& is_cancelled = {},
                               size_t sys_anchor = 0,
-                              const f32* const* embed_override = nullptr);
+                              const f32* const* embed_override = nullptr,
+                              const LogitAdjust* logit_adjust = nullptr);
 
     RunResult run_completion(const std::vector<int>& ids, const SamplerParams& sp, int max_new,
                              bool reuse_kv, const std::function<bool(int)>& on_token,
                              Telemetry* tele = nullptr,
                              const std::function<void(int, int)>& on_prefill_progress = {},
-                             const std::function<bool()>& is_cancelled = {});
+                             const std::function<bool()>& is_cancelled = {},
+                             const LogitAdjust* logit_adjust = nullptr);
 
     RunResult run_chat_completion(const std::vector<ChatMessage>& msgs, const std::string& effort,
                                   const std::string& tools_json, const SamplerParams& sp, int max_new,
                                   Telemetry* tele, const std::function<bool(int)>& on_token,
                                   const std::function<void(int, int)>& on_prefill_progress = {},
-                                  const std::function<bool()>& is_cancelled = {});
+                                  const std::function<bool()>& is_cancelled = {},
+                                  const std::string& json_schema = "",
+                                  const LogitAdjust* logit_adjust = nullptr);
 };
 
 } // namespace nc

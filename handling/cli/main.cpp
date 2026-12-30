@@ -376,6 +376,33 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
     return 0;
 }
 
+static void print_usage(FILE* f) {
+    fprintf(f,
+            "NimbleChonk (%s) — Native Linux MoE Engine (core/ + handling/)\n"
+            "Usage:\n"
+            "  nimblechonk serve        [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
+            "  nimblechonk run          [--config FILE] [--ckpt DIR] [--prompt TEXT] [--image PATH] [--effort low|high|max] [--show-thinking]\n"
+            "  nimblechonk bench        [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
+            "  nimblechonk sweep        [--config FILE] [--ckpt DIR] [--tokens N]\n"
+            "  nimblechonk topics-build [--traces FILE] [--base FILE] [--out FILE] [--clusters 64]\n"
+            "  nimblechonk update       [--check] [--yes]\n"
+            "  nimblechonk doctor       [--config FILE]\n"
+            "  nimblechonk telemetry    [show | reset-id | extended on|off]\n"
+            "  nimblechonk config       [--config FILE] [overrides...]\n"
+            "Common overrides:\n"
+            "  --offline  --auto-update on|off  --no-auto-update  --extended-telemetry on|off\n"
+            "  --ram-gb G (24.0)  --ram-reserve-hard-gib G (3.0)  --ram-reserve-soft-gib G (4.0)\n"
+            "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"
+            "  --gdp-nvfp4 on|off  --head-q6 on|off  --head-fp8 on|off  --kv-host-kv on|off\n"
+            "  --mtp-spec on|off  --mtp-experts N (192)  --mtp-bits 2|4\n"
+            "  --cpu-hard-cap-pct P (90)  --cpu-soft-cap-pct P (80)  --rt-io-thread on|off\n"
+            "  --disk-spillover on|off  --disk-cache-dir DIR  --disk-cache-max-gb G (8.0)  --disk-min-tokens N (1024)\n"
+            "  --ctx N (262144)   --expfile auto|off|PATH  --expfile2 auto|off|PATH  --no-lock\n"
+            "  --dflash PATH|off  --dflash-quant q4|fp8|bf16  --dflash-k N (4)  --dflash-block N (4)\n"
+            "  --dflash-tap M (0..3)  --dflash-miss-gate X (2.5)  --dflash-no-selector\n",
+            build_version().c_str());
+}
+
 int main(int argc, char** argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -385,6 +412,14 @@ int main(int argc, char** argv) {
     CliArgs a = parse_cli(argc, argv);
     if (a.cmd.empty() && a.has("version")) {
         printf("nimblechonk %s\n", build_version().c_str());
+        return 0;
+    }
+    bool want_help = (a.cmd == "help" || a.has("help"));
+    for (const auto& p : a.pos) {
+        if (p == "-h" || p == "--help") want_help = true;
+    }
+    if (want_help) {
+        print_usage(stdout);
         return 0;
     }
 
@@ -473,27 +508,6 @@ int main(int argc, char** argv) {
         return system(cmd.c_str()) == 0 ? 0 : 1;
     }
 
-    fprintf(stderr,
-            "NimbleChonk (%s) — Native Linux MoE Engine (core/ + handling/)\n"
-            "Usage:\n"
-            "  nimblechonk serve        [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
-            "  nimblechonk run          [--config FILE] [--ckpt DIR] [--prompt TEXT] [--image PATH] [--effort low|high|max] [--show-thinking]\n"
-            "  nimblechonk bench        [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
-            "  nimblechonk sweep        [--config FILE] [--ckpt DIR] [--tokens N]\n"
-            "  nimblechonk topics-build [--traces FILE] [--base FILE] [--out FILE] [--clusters 64]\n"
-            "  nimblechonk update       [--check] [--yes]\n"
-            "  nimblechonk doctor       [--config FILE]\n"
-            "  nimblechonk telemetry    [show | reset-id | extended on|off]\n"
-            "  nimblechonk config       [--config FILE] [overrides...]\n"
-            "Common overrides:\n"
-            "  --offline  --auto-update on|off  --no-auto-update  --extended-telemetry on|off\n"
-            "  --ram-gb G (24.0)  --ram-reserve-hard-gib G (3.0)  --ram-reserve-soft-gib G (4.0)\n"
-            "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"
-            "  --cpu-hard-cap-pct P (90)  --cpu-soft-cap-pct P (80)  --rt-io-thread on|off\n"
-            "  --disk-spillover on|off  --disk-cache-dir DIR  --disk-cache-max-gb G (8.0)  --disk-min-tokens N (1024)\n"
-            "  --ctx N (262144)   --expfile auto|off|PATH  --expfile2 auto|off|PATH  --no-lock\n"
-            "  --dflash PATH|off  --dflash-quant q4|fp8|bf16  --dflash-k N (4)  --dflash-block N (4)\n"
-            "  --dflash-tap M (0..3)  --dflash-miss-gate X (2.5)  --dflash-no-selector\n",
-            build_version().c_str());
+    print_usage(stderr);
     return 1;
 }

@@ -1282,7 +1282,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
         vram_slab_ = gpu::slab_bytes(slab_);
         slab_target_ = opt_.vram_slots;
     }
-    if (opt_.mix0_cache > 1 && n_run_ > 0 && m_->blk[0].spec.mixer == 'M' && m_->blk[0].db_fused) {
+    if (opt_.mix0_cache > 1 && n_run_ > 0 && m_->blk[0].spec.mixer == 'M') {
         Impl::Mix0& t = m_->mix0;
         t.R = m_->blk[0].wqkvg.rows;
         t.built = std::min(opt_.mix0_cache, c.vocab);
@@ -2585,10 +2585,14 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 if (ahm & 8) gpu::run_ahead_mat(k.wo);
                 gpu::gdp_step(k.gdp, qk, qk + (dptr)gpu::gdp_dims(k.gdp).qkvg_cols() * sizeof(f32), m.y, B);
             } else {
-                gpu::mv(k.wqkvg, m.x, m.qkvg, B);
+                dptr qk = m.qkvg;
+                if (tab) qk = queue_mix0(k);
+                else gpu::mv(k.wqkvg, m.x, m.qkvg, B);
                 tail_anchor(b);
+                read_behind_mixer(b);
                 gpu::mv(k.wdb, m.x, m.db, B);
-                gpu::gdp_step(k.gdp, m.qkvg, m.db, m.y, B);
+                if (ahm & 8) gpu::run_ahead_mat(k.wo);
+                gpu::gdp_step(k.gdp, qk, m.db, m.y, B);
             }
             gpu::mv(k.wo, m.y, m.u, B);
             if (trace) tr(pre(b, "y"), m.y, (size_t)c.gdp_odim());

@@ -155,15 +155,19 @@ void handle_tokenize(int cfd, const HttpReq& req, const Runtime& rt,
                 if (parse_messages_json(*jm, msgs, parse_err)) {
                     std::string effort = normalize_effort(j.string_or("reasoning_effort", def_effort), def_effort);
                     std::string tools_json;
+                    std::string json_schema;
                     if (const Json* jtools = j.find("tools"); jtools && jtools->is_array() && jtools->size() > 0) {
                         std::string te = tools_error(*jtools);
                         if (!te.empty()) parse_err = te;
                         else tools_json = tools_json_canonical(*jtools);
                     }
                     if (parse_err.empty()) {
+                        parse_response_format_json(j, json_schema, parse_err);
+                    }
+                    if (parse_err.empty()) {
                         std::string ce = chat_error(msgs, effort);
                         if (!ce.empty()) parse_err = ce;
-                        else ids = build_prompt(rt.tok, msgs, effort, tools_json);
+                        else ids = build_prompt(rt.tok, msgs, effort, tools_json, json_schema);
                     }
                 }
             } else {
@@ -450,6 +454,9 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             std::vector<ChatMessage> msgs;
             std::string effort = def_effort;
             std::string tools_json;
+            std::string json_schema;
+            ToolChoice tool_choice;
+            LogitAdjust logit_adj;
             SamplerParams sp;
             int max_new = def_max_tokens;
             bool stream = false;
@@ -469,16 +476,27 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                             parse_err = "image input received, but this checkpoint has no vision_encoder weights (run tools/ncx_fetch_vision.py to add vision.safetensors)";
                         }
                         effort = normalize_effort(j.string_or("reasoning_effort", def_effort), def_effort);
-                        if (const Json* jt = j.find("tools"); jt && jt->is_array() && jt->size() > 0) {
+                        const Json* jt = j.find("tools");
+                        if (jt && jt->is_array() && jt->size() > 0) {
                             std::string te = tools_error(*jt);
                             if (!te.empty()) parse_err = te;
                             else tools_json = tools_json_canonical(*jt);
+                        }
+                        if (parse_err.empty()) {
+                            parse_tool_choice_json(j, jt, tool_choice, parse_err);
+                        }
+                        if (parse_err.empty()) {
+                            parse_response_format_json(j, json_schema, parse_err);
                         }
                         if (parse_err.empty()) {
                             std::string ce = chat_error(msgs, effort);
                             if (!ce.empty()) parse_err = ce;
                         }
                         if (parse_err.empty()) {
+                            if (tool_choice.mode == ToolChoice::NONE) {
+                                const int id_tc = rt.tok.find_special("[TOOL_CALLS]");
+                                if (id_tc >= 0) logit_adj.bias.push_back({id_tc, -100.0f});
+                            }
                             parse_sampler_json(j, (u64)time(nullptr) ^ req_seq.load(), sp);
                             max_new = (int)j.i64_or("max_completion_tokens", j.i64_or("max_tokens", def_max_tokens));
                             if (max_new < 1) max_new = def_max_tokens;
@@ -636,7 +654,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     if (!stream && ((++non_stream_tok & 3) == 0) && is_client_disconnected(cfd)) client_ok = false;
                     if (!client_ok || stop_filter.hit) return false;
                     return cont;
-                }, hooks.progress, hooks.cancelled);
+                }, hooks.progress, hooks.cancelled, json_schema, logit_adj.active() ? &logit_adj : nullptr);
 
                 std::vector<OutputParser::Delta> tail;
                 parser.finish(&tail);
@@ -673,7 +691,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 if (client_ok) {
                     rt.radix.record_turn(*rt.eng, msgs, effort, tools_json,
                                          parsed.content, parsed.reasoning, parsed.tool_calls,
-                                         res.hit_eos, (size_t)res.n_prompt);
+                                         res.hit_eos, (size_t)res.n_prompt, json_schema);
                 }
 
                 if (stream) {

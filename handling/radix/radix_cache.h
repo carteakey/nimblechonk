@@ -36,6 +36,7 @@ struct SavedConv {
     std::vector<ChatMessage> msgs;
     std::string effort;
     std::string tools_json;
+    std::string json_schema;
     std::string content;
     std::string reasoning;
     std::vector<ToolCall> calls;
@@ -94,7 +95,8 @@ public:
     void clear(Engine* eng, DFlash2Gen* dflash);
 
     bool extends_last_conv(const Engine& eng, const std::vector<ChatMessage>& msgs,
-                           const std::string& effort, const std::string& tools_json) const;
+                           const std::string& effort, const std::string& tools_json,
+                           const std::string& json_schema = "") const;
 
     void save_checkpoint(Engine& eng, const std::string& preferred_label = "");
 
@@ -107,13 +109,13 @@ public:
     std::vector<int> resolve_chat(Engine& eng, DFlash2Gen* dflash, const Tekken& tok, int eos_id,
                                   const std::vector<ChatMessage>& msgs, const std::string& effort,
                                   const std::string& tools_json, size_t& common_out,
-                                  std::string& mode_out);
+                                  std::string& mode_out, const std::string& json_schema = "");
 
     void record_turn(const Engine& eng, const std::vector<ChatMessage>& msgs,
                      const std::string& effort, const std::string& tools_json,
                      const std::string& content, const std::string& reasoning,
                      const std::vector<ToolCall>& calls, bool hit_eos,
-                     size_t pre_gen_pos = 0);
+                     size_t pre_gen_pos = 0, const std::string& json_schema = "");
 
     std::vector<RadixCkptInfo> snapshot() const;
 

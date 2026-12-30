@@ -52,8 +52,11 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
     return std::string();
 }
 
-std::string model_settings_json(const std::string& effort) {
+std::string model_settings_json(const std::string& effort, const std::string& json_schema) {
     if (!effort_ok(effort)) die("reasoning_effort should be one of low, high, max, got '%s'", effort.c_str());
+    if (!json_schema.empty()) {
+        return "{\"json_schema\": " + json_schema + ", \"reasoning_effort\": \"" + effort + "\"}";
+    }
     return "{\"reasoning_effort\": \"" + effort + "\"}";
 }
 
@@ -67,8 +70,8 @@ static bool has_tools(const std::string& tools_json) {
 }
 
 void chat_begin(const Tekken& tok, const std::string* system, const std::string& effort, const std::string& tools_json,
-                std::vector<int>& ids) {
-    const std::string settings = model_settings_json(effort);
+                std::vector<int>& ids, const std::string& json_schema) {
+    const std::string settings = model_settings_json(effort, json_schema);
     ids.push_back(tok.bos);
     if (system) {
         ids.push_back(tok.special("[SYSTEM_PROMPT]"));
@@ -130,16 +133,16 @@ void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_b
 std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
                                  int img_id, int img_break_id, int img_end_id,
                                  const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
-                                 const std::string& tools_json) {
+                                 const std::string& tools_json, const std::string& json_schema) {
     std::string err = chat_error(messages, effort);
     if (!err.empty()) die("chat: %s", err.c_str());
     refs.clear();
     std::vector<int> ids;
     size_t first = 0;
     if (!messages.empty() && messages[0].role == "system") {
-        chat_begin(tok, &messages[0].content, effort, tools_json, ids);
+        chat_begin(tok, &messages[0].content, effort, tools_json, ids, json_schema);
         first = 1;
-    } else chat_begin(tok, nullptr, effort, tools_json, ids);
+    } else chat_begin(tok, nullptr, effort, tools_json, ids, json_schema);
     int img_cursor = 0;
     for (size_t i = first; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
@@ -184,15 +187,15 @@ void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<i
 }
 
 std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
-                              const std::string& tools_json) {
+                              const std::string& tools_json, const std::string& json_schema) {
     std::string err = chat_error(messages, effort);
     if (!err.empty()) die("chat: %s", err.c_str());
     std::vector<int> ids;
     size_t first = 0;
     if (!messages.empty() && messages[0].role == "system") {
-        chat_begin(tok, &messages[0].content, effort, tools_json, ids);
+        chat_begin(tok, &messages[0].content, effort, tools_json, ids, json_schema);
         first = 1;
-    } else chat_begin(tok, nullptr, effort, tools_json, ids);
+    } else chat_begin(tok, nullptr, effort, tools_json, ids, json_schema);
     for (size_t i = first; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
         if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);
@@ -207,13 +210,14 @@ std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>&
 // that the ids equal build_prompt's and build_prompt_mm's).
 std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
                                       int img_id, int img_break_id, int img_end_id, const std::vector<ImageLayout>& layouts,
-                                      std::vector<PromptEmbedRef>& refs, PromptCounts& c, const std::string& tools_json) {
+                                      std::vector<PromptEmbedRef>& refs, PromptCounts& c, const std::string& tools_json,
+                                      const std::string& json_schema) {
     std::string err = chat_error(messages, effort);
     if (!err.empty()) die("chat: %s", err.c_str());
     refs.clear();
     c = PromptCounts();
     std::vector<int> ids;
-    const std::string settings = model_settings_json(effort);
+    const std::string settings = model_settings_json(effort, json_schema);
     const bool sys = !messages.empty() && messages[0].role == "system";
     ids.push_back(tok.bos);
     if (sys) {
@@ -586,11 +590,15 @@ static void py_dump(std::string& o, const Json& v) {
     }
 }
 
+std::string json_canonical(const Json& value) {
+    std::string o;
+    py_dump(o, value);
+    return o;
+}
+
 std::string tools_json_canonical(const Json& tools) {
     if (!tools.is_array() || tools.size() == 0) return std::string();
-    std::string o;
-    py_dump(o, tools);
-    return o;
+    return json_canonical(tools);
 }
 
 } // namespace nc

@@ -88,9 +88,17 @@ void send_http_json(int fd, int status, const char* status_text, const std::stri
 ReqReadStatus read_http_req(int fd, HttpReq& req);
 bool check_api_auth(const HttpReq& req, const std::string& api_key);
 
+struct ToolChoice {
+    enum Mode { AUTO = 0, NONE = 1, REQUIRED = 2, NAMED = 3 };
+    Mode mode = AUTO;
+    std::string function_name;
+};
+
 // OpenAI request parsing helpers
 std::string normalize_effort(const std::string& raw, const std::string& fallback);
 bool parse_messages_json(const Json& jmsgs, std::vector<ChatMessage>& out, std::string& err);
 void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs);
+bool parse_tool_choice_json(const Json& req, const Json* jtools, ToolChoice& out, std::string& err);
+bool parse_response_format_json(const Json& req, std::string& json_schema_out, std::string& err);
 
 } // namespace nc
