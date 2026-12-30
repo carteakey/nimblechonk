@@ -17,6 +17,8 @@
 #include "kernels/gpu/cuda.h"
 #include "radix/radix_cache.h"
 #include "telemetry/reporter.h"
+#include "tokenizer/chat.h"
+#include "tokenizer/tekken.h"
 #include "update/updater.h"
 #include "vision/img_decode.h"
 
@@ -259,6 +261,194 @@ static void test_handling_and_radix_helpers() {
     }
 }
 
+static std::string b64_encode_byte(u8 b) {
+    static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out(4, '=');
+    out[0] = kTab[(b >> 2) & 0x3F];
+    out[1] = kTab[(b & 0x03) << 4];
+    return out;
+}
+
+static Tekken make_test_tekken() {
+    std::string js = "{\"config\":{\"pattern\":\"";
+    const std::string& pat = presplit_pattern(Presplit::DIGIT_SINGLE);
+    for (char c : pat) {
+        if (c == '\\' || c == '"') js.push_back('\\');
+        js.push_back(c);
+    }
+    js += "\",\"default_vocab_size\":296,\"default_num_special_tokens\":40,\"version\":\"v15\"},\"special_tokens\":[";
+    struct Sp { int rank; const char* name; };
+    const Sp sps[] = {
+        {0, "<unk>"}, {1, "<s>"}, {2, "</s>"}, {3, "[INST]"}, {4, "[/INST]"},
+        {5, "[AVAILABLE_TOOLS]"}, {6, "[/AVAILABLE_TOOLS]"}, {7, "[TOOL_RESULTS]"}, {8, "[/TOOL_RESULTS]"},
+        {9, "[TOOL_CALLS]"}, {10, "[IMG]"}, {12, "[IMG_BREAK]"}, {13, "[IMG_END]"},
+        {17, "[SYSTEM_PROMPT]"}, {18, "[/SYSTEM_PROMPT]"}, {32, "[ARGS]"},
+        {34, "[THINK]"}, {35, "[/THINK]"}, {36, "[MODEL_SETTINGS]"}, {37, "[/MODEL_SETTINGS]"},
+    };
+    for (size_t i = 0; i < sizeof(sps) / sizeof(sps[0]); ++i) {
+        if (i) js += ',';
+        js += "{\"rank\":" + std::to_string(sps[i].rank) + ",\"token_str\":\"" + sps[i].name + "\",\"is_control\":true}";
+    }
+    js += "],\"vocab\":[";
+    for (int r = 0; r < 256; ++r) {
+        if (r) js += ',';
+        js += "{\"rank\":" + std::to_string(r) + ",\"token_bytes\":\"" + b64_encode_byte((u8)r) + "\"}";
+    }
+    js += "]}";
+    TekkenOptions opt;
+    opt.quiet = true;
+    return Tekken::parse(js.data(), js.size(), opt, "<test>");
+}
+
+static void test_pi_compat_and_tool_images() {
+    // 1. Consecutive assistant messages (Issue #4 / Pi compaction)
+    {
+        std::vector<ChatMessage> msgs;
+        msgs.push_back({"system", "sys"});
+        msgs.push_back({"user", "hi"});
+        ChatMessage a1{"assistant", "part one", "thought one"};
+        ChatMessage a2{"assistant", "part two", "thought two"};
+        msgs.push_back(a1);
+        msgs.push_back(a2);
+        msgs.push_back({"user", "next"});
+        normalize_system_messages(msgs);
+        merge_consecutive_user_messages(msgs);
+        merge_consecutive_assistant_messages(msgs);
+        check(msgs.size() == 4 && msgs[2].role == "assistant" &&
+              msgs[2].content == "part one\n\npart two" &&
+              msgs[2].reasoning == "thought one\n\nthought two" &&
+              chat_error(msgs, "low").empty(),
+              "pi_compat: merges consecutive assistant messages into valid alternation");
+    }
+    // Consecutive assistant: plain text followed by tool_call assistant message
+    {
+        std::vector<ChatMessage> msgs;
+        msgs.push_back({"user", "run it"});
+        msgs.push_back({"assistant", "Let me check."});
+        ChatMessage a_tc{"assistant", "", "", {{"read", "{\"path\":\"a.txt\"}"}}};
+        msgs.push_back(a_tc);
+        msgs.push_back({"tool", "ok"});
+        msgs.push_back({"assistant", "Done."});
+        msgs.push_back({"user", "thanks"});
+        normalize_system_messages(msgs);
+        merge_consecutive_user_messages(msgs);
+        merge_consecutive_assistant_messages(msgs);
+        check(msgs.size() == 5 && msgs[1].role == "assistant" &&
+              msgs[1].content == "Let me check." && msgs[1].tool_calls.size() == 1 &&
+              chat_error(msgs, "high").empty(),
+              "pi_compat: merges plain assistant into following tool_calls assistant");
+    }
+
+    // 2. Multiple leading + mid-chat system/developer messages (Pi compaction)
+    {
+        const char* raw = R"([
+            {"role":"system","content":"sys A"},
+            {"role":"developer","content":"sys B"},
+            {"role":"user","content":"turn 1"},
+            {"role":"assistant","content":"reply 1"},
+            {"role":"system","content":"<compaction>summary</compaction>"},
+            {"role":"user","content":"turn 2"}
+        ])";
+        std::vector<ChatMessage> msgs;
+        std::string err;
+        Json j = Json::parse(raw, strlen(raw));
+        check(parse_messages_json(j, msgs, err), "pi_compat: parses leading + mid-chat system/developer messages");
+        normalize_system_messages(msgs);
+        merge_consecutive_user_messages(msgs);
+        merge_consecutive_assistant_messages(msgs);
+        check(msgs.size() == 4 &&
+              msgs[0].role == "system" && msgs[0].content == "sys A\n\nsys B" &&
+              msgs[3].role == "user" && msgs[3].content == "<compaction>summary</compaction>\n\nturn 2" &&
+              chat_error(msgs, "high").empty(),
+              "pi_compat: normalizes leading & mid-chat system messages without HTTP 400");
+    }
+
+    // 3. normalize_effort + effort == "none" pre-closed [THINK][/THINK]
+    {
+        check(normalize_effort("xhigh", "low") == "max", "effort: xhigh -> max");
+        check(normalize_effort("XHIGH", "low") == "max", "effort: case-insensitive XHIGH -> max");
+        check(normalize_effort("off", "high") == "none", "effort: off -> none");
+        check(normalize_effort("none", "high") == "none", "effort: none -> none");
+        check(normalize_effort("minimal", "high") == "low", "effort: minimal -> low");
+        check(normalize_effort("medium", "low") == "high", "effort: medium -> high");
+        check(normalize_effort("unknown", "high") == "high", "effort: unknown -> fallback");
+        check(model_settings_json("none") == "{\"reasoning_effort\": \"low\"}",
+              "effort: model_settings_json('none') emits reasoning_effort low");
+
+        Tekken tok = make_test_tekken();
+        std::vector<ChatMessage> msgs = {{"user", "hi"}};
+        std::vector<int> ids = build_prompt(tok, msgs, "none");
+        const int id_think = tok.special("[THINK]");
+        const int id_end_think = tok.special("[/THINK]");
+        check(ids.size() >= 2 && ids[ids.size() - 2] == id_think && ids[ids.size() - 1] == id_end_think,
+              "effort: build_prompt with effort='none' appends [THINK][/THINK]");
+    }
+
+    // 4. Tool-result image parts rendered as [IMG] blocks without shifting img_cursor
+    {
+        // Minimal valid 1x1 PNG (67 bytes) base64
+        const char* kPng1x1 = "data:image/png;base64,"
+                              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        std::string raw = std::string(R"([
+            {"role":"user","content":"screenshot please"},
+            {"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"snap","arguments":"{}"}}]},
+            {"role":"tool","content":[
+                {"type":"text","text":"captured:"},
+                {"type":"image_url","image_url":{"url":")") + kPng1x1 + R"("}}
+            ]},
+            {"role":"assistant","content":"Got it."},
+            {"role":"user","content":[
+                {"type":"text","text":"compare with this:"},
+                {"type":"image_url","image_url":{"url":")" + kPng1x1 + R"("}}
+            ]}
+        ])";
+        std::vector<ChatMessage> msgs;
+        std::string err;
+        Json j = Json::parse(raw.data(), raw.size());
+        check(parse_messages_json(j, msgs, err), "tool_images: parse_messages_json accepts image_url in tool role");
+        check(chat_has_images(msgs) && msgs[2].role == "tool" && msgs[2].parts.size() == 2 &&
+              msgs[2].parts[1].kind == ContentPart::IMAGE,
+              "tool_images: tool message preserves IMAGE ContentPart");
+
+        Tekken tok = make_test_tekken();
+        const int id_img = tok.special("[IMG]");
+        const int id_brk = tok.special("[IMG_BREAK]");
+        const int id_end = tok.special("[IMG_END]");
+        const int id_tr0 = tok.special("[TOOL_RESULTS]");
+        const int id_tr1 = tok.special("[/TOOL_RESULTS]");
+        // Tool image layout: 1x2 (2 patches); User image layout: 2x1 (2 patches)
+        std::vector<ImageLayout> layouts = {{1, 2}, {2, 1}};
+        std::vector<PromptEmbedRef> refs;
+        std::vector<int> ids = build_prompt_mm(tok, msgs, "low", id_img, id_brk, id_end, layouts, refs);
+
+        // Verify refs: 2 patches for ordinal 0 (tool) + 2 patches for ordinal 1 (user)
+        bool refs_ok = (refs.size() == 4 &&
+                        refs[0].image_ordinal == 0 && refs[0].patch_index == 0 &&
+                        refs[1].image_ordinal == 0 && refs[1].patch_index == 1 &&
+                        refs[2].image_ordinal == 1 && refs[2].patch_index == 0 &&
+                        refs[3].image_ordinal == 1 && refs[3].patch_index == 1);
+        // Verify ordinal 0 [IMG] tokens lie strictly inside [TOOL_RESULTS] ... [/TOOL_RESULTS]
+        size_t tr_open = 0, tr_close = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] == id_tr0) tr_open = i;
+            if (ids[i] == id_tr1) tr_close = i;
+        }
+        bool inside_tool = (tr_open > 0 && tr_close > tr_open &&
+                            refs[0].token_index > tr_open && refs[1].token_index < tr_close &&
+                            refs[2].token_index > tr_close);
+        check(refs_ok && inside_tool,
+              "tool_images: renders [IMG] inside [TOOL_RESULTS] and preserves img_cursor for later user image");
+
+        std::vector<PromptEmbedRef> refs_c;
+        PromptCounts pc;
+        std::vector<int> ids_c = build_prompt_counted(tok, msgs, "low", id_img, id_brk, id_end, layouts, refs_c, pc);
+        check(ids_c == ids && pc.messages.size() == 5 &&
+              pc.messages[2].role == "tool" && pc.messages[2].image_tokens == 3 &&
+              pc.messages[4].role == "user" && pc.messages[4].image_tokens == 4,
+              "tool_images: build_prompt_counted matches build_prompt_mm and counts tool image tokens");
+    }
+}
+
 int main() {
     gpu::init();
     // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
@@ -271,6 +461,7 @@ int main() {
     test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
     test_yaml_config();
     test_handling_and_radix_helpers();
+    test_pi_compat_and_tool_images();
 
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

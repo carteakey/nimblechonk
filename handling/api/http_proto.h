@@ -91,6 +91,8 @@ bool check_api_auth(const HttpReq& req, const std::string& api_key);
 // OpenAI request parsing helpers
 std::string normalize_effort(const std::string& raw, const std::string& fallback);
 bool parse_messages_json(const Json& jmsgs, std::vector<ChatMessage>& out, std::string& err);
+void normalize_system_messages(std::vector<ChatMessage>& msgs);
 void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs);
+void merge_consecutive_assistant_messages(std::vector<ChatMessage>& msgs);
 
 } // namespace nc

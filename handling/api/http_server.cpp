@@ -135,6 +135,46 @@ bool serve_static_ui(int cfd, const std::string& req_path,
     return false;
 }
 
+std::string resolve_request_effort(const Json& j, const std::string& def_effort) {
+    std::string raw = j.string_or("reasoning_effort", "");
+    if (raw.empty()) {
+        if (const Json* jr = j.find("reasoning"); jr && jr->is_object()) {
+            raw = jr->string_or("effort", "");
+        }
+    }
+    if (raw.empty()) {
+        if (const Json* jctk = j.find("chat_template_kwargs"); jctk && jctk->is_object()) {
+            raw = jctk->string_or("reasoning_effort", "");
+        }
+    }
+    std::string effort = normalize_effort(raw, def_effort);
+    if (const Json* jet = j.find("enable_thinking"); jet && jet->is_bool() && !jet->as_bool()) {
+        effort = "none";
+    }
+    if (const Json* jctk = j.find("chat_template_kwargs"); jctk && jctk->is_object()) {
+        if (const Json* jet = jctk->find("enable_thinking"); jet && jet->is_bool() && !jet->as_bool()) {
+            effort = "none";
+        }
+    }
+    return effort;
+}
+
+int parse_reasoning_budget(const Json& j) {
+    i64 b = j.i64_or("reasoning_budget_tokens", 0);
+    if (b <= 0) b = j.i64_or("thinking_budget_tokens", 0);
+    if (b <= 0) {
+        if (const Json* jr = j.find("reasoning"); jr && jr->is_object()) {
+            b = jr->i64_or("max_tokens", 0);
+        }
+    }
+    if (b <= 0) {
+        if (const Json* jt = j.find("thinking"); jt && jt->is_object()) {
+            b = jt->i64_or("budget_tokens", 0);
+        }
+    }
+    return b > 0 ? (int)b : 0;
+}
+
 void handle_tokenize(int cfd, const HttpReq& req, const Runtime& rt,
                      const std::string& model_name, const std::string& def_effort) {
     std::string parse_err;
@@ -153,7 +193,10 @@ void handle_tokenize(int cfd, const HttpReq& req, const Runtime& rt,
             } else if (const Json* jm = j.find("messages")) {
                 std::vector<ChatMessage> msgs;
                 if (parse_messages_json(*jm, msgs, parse_err)) {
-                    std::string effort = normalize_effort(j.string_or("reasoning_effort", def_effort), def_effort);
+                    normalize_system_messages(msgs);
+                    merge_consecutive_user_messages(msgs);
+                    merge_consecutive_assistant_messages(msgs);
+                    std::string effort = resolve_request_effort(j, def_effort);
                     std::string tools_json;
                     if (const Json* jtools = j.find("tools"); jtools && jtools->is_array() && jtools->size() > 0) {
                         std::string te = tools_error(*jtools);
@@ -452,6 +495,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             std::string tools_json;
             SamplerParams sp;
             int max_new = def_max_tokens;
+            int reasoning_budget = 0;
             bool stream = false;
             bool include_usage = false;
             std::vector<std::string> stops;
@@ -464,11 +508,13 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     if (!j.is_object() || !j.has("messages")) {
                         parse_err = "missing messages";
                     } else if (parse_messages_json(j.at("messages"), msgs, parse_err)) {
+                        normalize_system_messages(msgs);
                         merge_consecutive_user_messages(msgs);
+                        merge_consecutive_assistant_messages(msgs);
                         if (chat_has_images(msgs) && !rt.vision) {
                             parse_err = "image input received, but this checkpoint has no vision_encoder weights (run tools/ncx_fetch_vision.py to add vision.safetensors)";
                         }
-                        effort = normalize_effort(j.string_or("reasoning_effort", def_effort), def_effort);
+                        effort = resolve_request_effort(j, def_effort);
                         if (const Json* jt = j.find("tools"); jt && jt->is_array() && jt->size() > 0) {
                             std::string te = tools_error(*jt);
                             if (!te.empty()) parse_err = te;
@@ -482,6 +528,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                             parse_sampler_json(j, (u64)time(nullptr) ^ req_seq.load(), sp);
                             max_new = (int)j.i64_or("max_completion_tokens", j.i64_or("max_tokens", def_max_tokens));
                             if (max_new < 1) max_new = def_max_tokens;
+                            reasoning_budget = parse_reasoning_budget(j);
                             stream = j.bool_or("stream", false);
                             if (const Json* jso = j.find("stream_options"); jso && jso->is_object()) {
                                 include_usage = jso->bool_or("include_usage", false);
@@ -636,7 +683,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     if (!stream && ((++non_stream_tok & 3) == 0) && is_client_disconnected(cfd)) client_ok = false;
                     if (!client_ok || stop_filter.hit) return false;
                     return cont;
-                }, hooks.progress, hooks.cancelled);
+                }, hooks.progress, hooks.cancelled, reasoning_budget);
 
                 std::vector<OutputParser::Delta> tail;
                 parser.finish(&tail);

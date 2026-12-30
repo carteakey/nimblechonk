@@ -655,7 +655,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                                    const std::function<void(int, int)>& on_prefill_progress,
                                    const std::function<bool()>& is_cancelled,
                                    size_t sys_anchor,
-                                   const f32* const* embed_override) {
+                                   const f32* const* embed_override,
+                                   int reasoning_budget_tokens) {
     RunResult res;
     res.n_prompt = (int)ids.size();
     res.n_cached = (int)common;
@@ -875,7 +876,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tg;
     auto stopped = [&]() { return stop_flag && stop_flag->load(); };
 
-    if (dflash && dflash->loaded() && max_new > 1) {
+    if (dflash && dflash->loaded() && max_new > 1 && reasoning_budget_tokens <= 0) {
         res.n_gen = 1;
         bool cont = on_token(tok_id);
         if (tok_id == eos_id) {
@@ -924,14 +925,20 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         return res;
     }
 
-    std::unique_ptr<DraftGen> dg;
-    if (gs && max_new > 1) {
+    auto make_dg = [&](int rem) -> std::unique_ptr<DraftGen> {
+        if (!gs || rem <= 1) return nullptr;
         MtpSpec ms = mtp_spec;
         ms.on = ms.on && eng->mtp_ready();
         if (ms.on || (use_draft_head && eng->draft_ready())) {
-            dg.reset(new DraftGen(*eng, smp, delta, eos_id, DraftFault{}, ms, &mtp_policy, use_draft_head));
+            return std::make_unique<DraftGen>(*eng, smp, delta, eos_id, DraftFault{}, ms, &mtp_policy, use_draft_head);
         }
-    }
+        return nullptr;
+    };
+    std::unique_ptr<DraftGen> dg = make_dg(max_new);
+    const int id_think = tok.find_special("[THINK]");
+    const int id_end_think = tok.find_special("[/THINK]");
+    bool in_think = false;
+    int think_tokens = 0;
 
     for (int step = 0; step < max_new; ++step) {
         res.n_gen++;
@@ -960,9 +967,33 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             res.finish_reason = "stop";
             break;
         }
+        if (id_think >= 0 && tok_id == id_think) {
+            in_think = true;
+        } else if (id_end_think >= 0 && tok_id == id_end_think) {
+            in_think = false;
+        } else if (in_think) {
+            think_tokens++;
+        }
         if (step + 1 >= max_new || eng->pos() + 1 >= eng->options().max_ctx || stopped()) {
             res.finish_reason = "length";
             break;
+        }
+
+        if (reasoning_budget_tokens > 0 && id_end_think >= 0 && in_think &&
+            think_tokens >= reasoning_budget_tokens) {
+            // Budget reached inside [THINK]: settle any speculative drafts, commit the last
+            // reasoning token, and inject [/THINK] cleanly so the model can produce its answer.
+            if (dg) {
+                dg.reset();
+                if ((int)radix.kv_ids.size() > eng->pos()) radix.kv_ids.resize((size_t)eng->pos());
+            }
+            eng->step(tok_id, false);
+            radix.kv_ids.push_back(tok_id);
+            if (kv_window > 0 && eng->pos() >= kv_window) maybe_compact_kv_window();
+            tok_id = id_end_think;
+            in_think = false;
+            dg = make_dg(max_new - step - 1);
+            continue;
         }
 
         if (dg) {
@@ -1009,7 +1040,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                                        const std::string& tools_json, const SamplerParams& sp, int max_new,
                                        Telemetry* tele, const std::function<bool(int)>& on_token,
                                        const std::function<void(int, int)>& on_prefill_progress,
-                                       const std::function<bool()>& is_cancelled) {
+                                       const std::function<bool()>& is_cancelled,
+                                       int reasoning_budget_tokens) {
     if (chat_has_images(msgs)) {
         if (!vision) {
             RunResult err_res;
@@ -1031,7 +1063,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
             int img_cursor = 0;
             for (size_t i = n_prev + 1; i < msgs.size(); ++i) {
                 const ChatMessage& m = msgs[i];
-                if (m.role == "user") {
+                if (chat_implied_turn(msgs, i)) ids.push_back(tok.eos);
+                if (m.role == "user" || m.role == "tool") {
                     for (const ContentPart& p : m.parts) {
                         if (p.kind == ContentPart::IMAGE) {
                             auto e = encode_image_cached(p, enc_err, tele, is_cancelled, on_prefill_progress);
@@ -1043,14 +1076,18 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                             encoded.push_back(std::move(e));
                         }
                     }
-                    chat_user_mm(tok, m, vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id,
-                                 layouts, img_cursor, ids, tail_refs);
-                } else if (m.role == "assistant") {
-                    chat_assistant(tok, m, ids);
+                    if (m.role == "user") {
+                        chat_user_mm(tok, m, vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id,
+                                     layouts, img_cursor, ids, tail_refs);
+                    } else {
+                        chat_tool_result_mm(tok, m, vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id,
+                                            layouts, img_cursor, ids, tail_refs);
+                    }
                 } else {
-                    chat_tool_result(tok, m.content, ids);
+                    chat_assistant(tok, m, ids);
                 }
             }
+            if (!msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, ids);
             std::vector<const f32*> embed_ov(ids.size(), nullptr);
             const int dim = vision->text_dim();
             for (const auto& r : tail_refs) {
@@ -1058,11 +1095,13 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
             }
             return run_with_prefix(ids, common, "msg-continue", sp, max_new, false, tele, on_token,
                                    on_prefill_progress, is_cancelled, 0,
-                                   tail_refs.empty() ? nullptr : embed_ov.data());
+                                   tail_refs.empty() ? nullptr : embed_ov.data(),
+                                   reasoning_budget_tokens);
         }
 
         // Full multimodal prompt: encode all images on CPU (hash-cached) and build [IMG] token grid + embed_override
         for (const ChatMessage& m : msgs) {
+            if (m.role != "user" && m.role != "tool") continue;
             for (const ContentPart& p : m.parts) {
                 if (p.kind == ContentPart::IMAGE) {
                     auto e = encode_image_cached(p, enc_err, tele, is_cancelled, on_prefill_progress);
@@ -1092,7 +1131,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                             : radix.resolve_prefix_ids(*eng, dflash.get(), pre_ids, true, mode);
         if (common > first_img) common = first_img;
         return run_with_prefix(ids, common, mode, sp, max_new, false, tele, on_token,
-                               on_prefill_progress, is_cancelled, 0, embed_ov.data());
+                               on_prefill_progress, is_cancelled, 0, embed_ov.data(),
+                               reasoning_budget_tokens);
     }
 
     size_t common = 0;
@@ -1111,7 +1151,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         }
     }
     return run_with_prefix(ids, common, mode, sp, max_new, true, tele, on_token,
-                           on_prefill_progress, is_cancelled, sys_anchor);
+                           on_prefill_progress, is_cancelled, sys_anchor, nullptr,
+                           reasoning_budget_tokens);
 }
 
 } // namespace nc

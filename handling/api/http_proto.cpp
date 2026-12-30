@@ -250,9 +250,13 @@ bool check_api_auth(const HttpReq& req, const std::string& api_key) {
 }
 
 std::string normalize_effort(const std::string& raw, const std::string& fallback) {
-    if (raw == "low" || raw == "high" || raw == "max") return raw;
-    if (raw == "none" || raw == "minimal") return "low";
-    if (raw == "medium") return "high";
+    std::string lv = raw;
+    for (char& ch : lv) ch = (char)tolower((unsigned char)ch);
+    if (lv == "low" || lv == "high" || lv == "max" || lv == "none") return lv;
+    if (lv == "xhigh") return "max";
+    if (lv == "off") return "none";
+    if (lv == "minimal") return "low";
+    if (lv == "medium") return "high";
     return fallback;
 }
 
@@ -343,6 +347,36 @@ bool parse_messages_json(const Json& jmsgs, std::vector<ChatMessage>& out, std::
     return true;
 }
 
+void normalize_system_messages(std::vector<ChatMessage>& msgs) {
+    std::vector<ChatMessage> out;
+    out.reserve(msgs.size());
+    bool seen_non_system = false;
+    for (auto& m : msgs) {
+        if (m.role == "system") {
+            m.reasoning.clear();
+            m.tool_calls.clear();
+            if (!seen_non_system) {
+                if (!out.empty() && out.back().role == "system") {
+                    if (!out.back().content.empty() && !m.content.empty()) out.back().content += "\n\n";
+                    out.back().content += m.content;
+                } else {
+                    out.push_back(std::move(m));
+                }
+            } else {
+                // Mid-chat system/developer messages (e.g. Pi compaction notices): preserve chronological
+                // position and prefix cache by rewriting as user content (merged with adjacent user turns).
+                if (m.content.empty() && m.parts.empty()) continue;
+                m.role = "user";
+                out.push_back(std::move(m));
+            }
+        } else {
+            seen_non_system = true;
+            out.push_back(std::move(m));
+        }
+    }
+    msgs = std::move(out);
+}
+
 void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs) {
     std::vector<ChatMessage> merged;
     merged.reserve(msgs.size());
@@ -373,6 +407,25 @@ void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs) {
             }
             if (!prev.content.empty() && !m.content.empty()) prev.content += "\n\n";
             prev.content += m.content;
+        } else {
+            merged.push_back(std::move(m));
+        }
+    }
+    msgs = std::move(merged);
+}
+
+void merge_consecutive_assistant_messages(std::vector<ChatMessage>& msgs) {
+    std::vector<ChatMessage> merged;
+    merged.reserve(msgs.size());
+    for (auto& m : msgs) {
+        if (!merged.empty() && merged.back().role == "assistant" && m.role == "assistant" &&
+            merged.back().tool_calls.empty()) {
+            ChatMessage& prev = merged.back();
+            if (!prev.reasoning.empty() && !m.reasoning.empty()) prev.reasoning += "\n\n";
+            prev.reasoning += m.reasoning;
+            if (!prev.content.empty() && !m.content.empty()) prev.content += "\n\n";
+            prev.content += m.content;
+            for (auto& tc : m.tool_calls) prev.tool_calls.push_back(std::move(tc));
         } else {
             merged.push_back(std::move(m));
         }

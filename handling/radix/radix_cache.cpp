@@ -1106,6 +1106,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
             ids = kv_ids;
             ids.push_back(eos_id);
             render_messages_tail(tok, msgs, last_conv.msgs.size() + 1, ids);
+            if (!msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, ids);
             common_out = kv_ids.size();
             mode_out = "msg-continue";
             last_mode = mode_out;
@@ -1138,6 +1139,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
 
             ids = kv_ids;
             render_messages_tail(tok, msgs, sc.msgs.size(), ids);
+            if (!msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, ids);
             if (ids.size() > kv_ids.size()) {
                 recent_convs_.resize(ri);
                 common_out = kv_ids.size();
@@ -1191,6 +1193,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
             std::vector<int> nvme_ids;
             size_t nvme_common = 0;
             if (restore_disk_entry(eng, dflash, target_hash, true, &tok, eos_id, &msgs, &nvme_ids, &nvme_common)) {
+                if (!msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, nvme_ids);
                 common_out = nvme_common;
                 mode_out = "nvme-msg-continue";
                 last_mode = mode_out;
